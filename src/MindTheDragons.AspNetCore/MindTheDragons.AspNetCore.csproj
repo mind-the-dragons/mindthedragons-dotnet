@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>12</LangVersion>
+    <IsAotCompatible>true</IsAotCompatible>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+    <RootNamespace>MindTheDragons</RootNamespace>
+
+    <PackageId>MindTheDragons.AspNetCore</PackageId>
+    <Version>0.1.0</Version>
+    <Authors>Mind the Dragons</Authors>
+    <Description>The Mind the Dragons Hatchling for MCP servers on ASP.NET Core. One line shows the owner of an MCP server how AI apps use its tools.</Description>
+    <PackageProjectUrl>https://mindthedragons.com</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/mind-the-dragons/mindthedragons-dotnet</RepositoryUrl>
+    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageTags>mcp;model-context-protocol;analytics;aspnetcore</PackageTags>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <ProjectReference Include="..\MindTheDragons\MindTheDragons.csproj" />
+    <None Include="..\..\README.md" Pack="true" PackagePath="\" />
+    <InternalsVisibleTo Include="MindTheDragons.Tests" />
+  </ItemGroup>
+
+</Project>
