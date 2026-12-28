@@ -12,7 +12,7 @@ It is written in C# and works with every .NET language.
 
 ## Install
 
-There are two packages. `MindTheDragons.AspNetCore` is for a server on ASP.NET Core. `MindTheDragons` is for every other server, and is all a server over standard input and output needs.
+There are two packages on NuGet. [`MindTheDragons.AspNetCore`](https://www.nuget.org/packages/MindTheDragons.AspNetCore) is for a server on ASP.NET Core. [`MindTheDragons`](https://www.nuget.org/packages/MindTheDragons) is for every other server, and is all a server over standard input and output needs.
 
 ```sh
 dotnet add package MindTheDragons.AspNetCore
