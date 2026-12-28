@@ -14,14 +14,15 @@ It is written in C# and works with every .NET language.
 
 There are two packages. `MindTheDragons.AspNetCore` is for a server on ASP.NET Core. `MindTheDragons` is for every other server, and is all a server over standard input and output needs.
 
-Until the packages are on NuGet, add them from a copy of this repository:
-
 ```sh
-git clone https://github.com/mind-the-dragons/mindthedragons-dotnet
-dotnet add reference mindthedragons-dotnet/src/MindTheDragons.AspNetCore
+dotnet add package MindTheDragons.AspNetCore
 ```
 
-For a server that is not on ASP.NET Core, add `mindthedragons-dotnet/src/MindTheDragons` instead.
+For a server that is not on ASP.NET Core:
+
+```sh
+dotnet add package MindTheDragons
+```
 
 Your server's key and the address to send to (`Endpoint`) come from Mind the Dragons when you add your server. Keep the key in a secret named `MINDTHEDRAGONS_KEY`. Never write it into your code.
 
