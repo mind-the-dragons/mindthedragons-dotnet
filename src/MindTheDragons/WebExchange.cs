@@ -20,7 +20,8 @@ internal interface IAnswerSink
     string? ContentEncoding { get; }
     string? SessionId { get; }
     bool HasLength { get; }
-    void SetLength(long length);
+    // Null for an answer whose length is not said.
+    void SetLength(long? length);
 }
 
 /// <summary>What is kept of the request itself: a few plain texts, read before the server runs.</summary>
@@ -55,6 +56,8 @@ internal sealed class WebExchange
     private bool _tooLarge;
     private int _status;
     private bool _stream;
+    // The server packed the answer (gzip, for example). Its bytes are passed on and not looked at.
+    private bool _packed;
     private string _session = "";
     private readonly MemoryStream _answered = new();
     private bool _answeredFull;
@@ -68,6 +71,8 @@ internal sealed class WebExchange
     private bool _holding;
     private bool _begun;
     private MemoryStream _held = new();
+    // How much of what is held was already searched for the end of an event.
+    private int _searched;
 
     internal WebExchange(Core core, RequestSeen request, IAnswerSink sink, Func<Identity?>? whoIs)
     {
@@ -154,6 +159,8 @@ internal sealed class WebExchange
         try
         {
             status = _sink.Status;
+            var encoding = (_sink.ContentEncoding ?? "").Trim();
+            _packed = encoding.Length > 0 && !encoding.Equals("identity", StringComparison.OrdinalIgnoreCase);
             lock (_lock)
             {
                 _status = status;
@@ -170,8 +177,9 @@ internal sealed class WebExchange
         if (!_holding) return;
         try
         {
-            var encoding = (_sink.ContentEncoding ?? "").ToLowerInvariant();
-            if ((encoding.Length > 0 && encoding != "identity") || !(status == 200 || (!_stream && (status == 400 || status == 404)))) _holding = false;
+            if (_packed || !(status == 200 || (!_stream && (status == 400 || status == 404)))) _holding = false;
+            // An event can go out longer or shorter than the server wrote it.
+            else if (_stream && _sink.HasLength) _sink.SetLength(null);
         }
         catch (Exception)
         {
@@ -237,7 +245,9 @@ internal sealed class WebExchange
     private byte[]? FirstEvent()
     {
         var all = _held.GetBuffer().AsSpan(0, (int)_held.Length);
-        var end = EventEndIn(all);
+        var end = EventEndIn(all, _searched);
+        // What was searched is not searched again. The end of an event has four signs at most.
+        _searched = end < 0 ? Math.Max(0, all.Length - 3) : 0;
         if (end < 0) return null;
         var first = AdjustEvent(all[..end].ToArray());
         var rest = all[end..].ToArray();
@@ -295,10 +305,10 @@ internal sealed class WebExchange
         }
     }
 
-    /// <summary>Says where the first event of an event stream ends: just after its empty line. -1 when it has not all arrived.</summary>
-    internal static int EventEndIn(ReadOnlySpan<byte> text)
+    /// <summary>Says where the first event of an event stream ends: just after its empty line. -1 when it has not all arrived. It looks from "start" on.</summary>
+    internal static int EventEndIn(ReadOnlySpan<byte> text, int start = 0)
     {
-        for (var at = 0; at < text.Length; at++)
+        for (var at = start; at < text.Length; at++)
         {
             var sign = text[at];
             if (sign != '\n' && sign != '\r') continue;
@@ -371,7 +381,7 @@ internal sealed class WebExchange
             bool look;
             lock (_lock)
             {
-                if (_recorded || _tooLarge) return;
+                if (_recorded || _tooLarge || _packed) return;
                 if (!_answeredFull)
                 {
                     if (_answered.Length + piece.Length > MaxWatchedAnswer) _answeredFull = true;
@@ -385,11 +395,17 @@ internal sealed class WebExchange
             if (!look) return;
             var finished = DateTimeOffset.UtcNow;
             AskWhoIs();
-            Work.Later(() => Look(finished, last: false));
+            Work.Later(Size(), () => Look(finished, last: false));
         }
         catch (Exception)
         {
         }
+    }
+
+    // How many bytes are kept of the request and the answer.
+    private long Size()
+    {
+        lock (_lock) return _asked.Length + _answered.Length;
     }
 
     // Asks the customer's Identify who the call is for, once, while the request is still there. It
@@ -422,7 +438,7 @@ internal sealed class WebExchange
         {
             var finished = DateTimeOffset.UtcNow;
             AskWhoIs();
-            Work.Later(() => Look(finished, last: true));
+            Work.Later(Size(), () => Look(finished, last: true));
         }
         catch (Exception)
         {

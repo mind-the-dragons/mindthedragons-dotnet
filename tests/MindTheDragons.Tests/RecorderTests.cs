@@ -213,4 +213,85 @@ public class RecorderTests
         Assert.Equal(450, sink.Records("tool_call").Count);
         Assert.Equal(3, sink.Requests);
     }
+
+    [Fact]
+    public async Task NothingOfTheRequestUnderWayGoesAlong()
+    {
+        // The service, with a real connection, because the client adds the headers of a trace itself.
+        var headers = "";
+        await using var service = await Served.Start(context =>
+        {
+            headers = string.Join("\n", context.Request.Headers.Select(one => one.Key + ": " + one.Value));
+            return Task.CompletedTask;
+        });
+        using (var activity = new System.Diagnostics.Activity("a tool"))
+        {
+            activity.SetIdFormat(System.Diagnostics.ActivityIdFormat.W3C);
+            activity.AddBaggage("user.email", "bram@dragons.test");
+            activity.Start();
+            var recorder = new Recorder(new RecorderOptions { Key = "test-key-not-real", Endpoint = service.Address + "/mcp" }, auto: false);
+            recorder.Record(new Call { Tool = "list_sightings", Outcome = Outcome.Success });
+            await recorder.FlushAsync();
+        }
+        Assert.Contains("X-MTD-SDK", headers);
+        Cases.MustNotHold(headers.ToLowerInvariant(), "traceparent", "baggage", "correlation-context", "bram");
+
+        var local = new AsyncLocal<string?> { Value = "of the request" };
+        var seen = new TaskCompletionSource<string?>();
+        Work.Apart(() =>
+        {
+            seen.SetResult(local.Value);
+            return Task.CompletedTask;
+        });
+        Assert.Null(await seen.Task);
+    }
+
+    [Fact]
+    public async Task WorkThatHoldsTooManyBytesIsDropped()
+    {
+        await Hatchling.FlushAsync();
+        var go = new TaskCompletionSource();
+        var ran = 0;
+        const long part = Work.MaxWaitingBytes / 2;
+        Assert.True(Work.Later(part, async () => await go.Task));
+        Assert.True(Work.Later(part, () => ran++));
+        Assert.False(Work.Later(1, () => ran += 100));
+        go.SetResult();
+        await Hatchling.FlushAsync();
+        Assert.Equal(1, ran);
+        Assert.True(Work.Later(part, () => ran++));
+        await Hatchling.FlushAsync();
+        Assert.Equal(2, ran);
+    }
+
+    [Fact]
+    public async Task WhatOneOfTwoServersNeverWantsSentIsNeverSent()
+    {
+        var sink = new Sink { Answer = """{"settings":{"values":{"list_sightings":{"limit":"all"}},"real_ids":["user"],"errors":"message"}}""" };
+        HatchlingOptions Options() => new() { Key = "test-key-not-real", Endpoint = sink.Endpoint, HttpClient = new HttpClient(sink) };
+        var recorder = new Core(Options()).Recorder;
+        recorder.SetTools(new[] { Cases.Tool() });
+        void Record() => recorder.Record(new Facts
+        {
+            Tool = "list_sightings", Outcome = Outcome.Error, ErrorText = "The archive is closed", ServerAddress = "https://mcp.dragons.com/mcp",
+            Inputs = new Dictionary<string, object?> { ["limit"] = 7 }, Identity = new Identity { User = "user-4711" },
+        });
+        Record();
+        await recorder.FlushAsync();
+        Assert.Contains("\"value\":\"7\"", sink.Text);
+        Assert.Contains("user-4711", sink.Text);
+        sink.Bodies.Clear();
+        sink.Headers.Clear();
+        // One call waits while the second server starts, with stricter settings.
+        Record();
+        var strict = Options();
+        strict.NeverSendValues = strict.NeverSendRealIds = strict.NeverSendAddress = true;
+        Assert.Same(recorder, new Core(strict).Recorder);
+        Record();
+        await recorder.FlushAsync();
+        Assert.Equal(2, sink.Records("tool_call").Count);
+        Assert.Empty(sink.Records("tool_values"));
+        Cases.MustNotHold(sink.Text, "archive", "user-4711");
+        Assert.All(sink.Headers, one => Assert.False(one.ContainsKey("X-MTD-Address")));
+    }
 }

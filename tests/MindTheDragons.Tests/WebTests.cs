@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Net;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -85,14 +86,22 @@ internal sealed class Served : IAsyncDisposable
 
     private Served(WebApplication app) => _app = app;
 
-    public static async Task<Served> Start(RequestDelegate server, MindTheDragonsOptions? options = null)
+    public static async Task<Served> Start(RequestDelegate server, MindTheDragonsOptions? options = null, Action<HttpContext>? before = null)
     {
         var builder = WebApplication.CreateSlimBuilder();
         builder.WebHost.UseUrls("http://127.0.0.1:0");
         builder.Logging.ClearProviders();
         var app = builder.Build();
+        if (before is not null)
+        {
+            app.Use(next => context =>
+            {
+                before(context);
+                return next(context);
+            });
+        }
         if (options is not null) app.UseMindTheDragons(options);
-        app.Map("/mcp", server);
+        app.Map("/mcp/{**rest}", server);
         await app.StartAsync();
         return new Served(app) { Address = app.Urls.First() };
     }
@@ -423,5 +432,120 @@ public class WebTests
         await using var without = await Served.Start(false, options);
         Assert.Equal(await plain.Post(Dragons.ListTools), await without.Post(Dragons.ListTools));
         await Sent();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task TheWriterAndTheStreamOfAnAnswerKeepTheirOrder(bool switches)
+    {
+        var options = Options(SwitchSink(Dragons.AllOn));
+        options.AllowAppSwitches = switches;
+        await using var tracked = await Served.Start(async context =>
+        {
+            context.Response.BodyWriter.Write("one "u8);
+            if (context.Request.Query.ContainsKey("boom")) throw new InvalidOperationException("the server's own exception");
+            await context.Response.Body.WriteAsync("two "u8.ToArray());
+            context.Response.BodyWriter.Write("three "u8);
+            await context.Response.Body.FlushAsync();
+            await context.Response.WriteAsync("four");
+        }, options);
+        Assert.Equal((200, "one two three four"), await tracked.Post(Dragons.Call(1, "{}")));
+        // What was written but not sent before an exception does not go out as a broken answer.
+        using var client = new HttpClient();
+        using var boom = await client.PostAsync(tracked.Address + "/mcp?boom=1", new StringContent(Dragons.Call(2, "{}"), Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.InternalServerError, boom.StatusCode);
+        Assert.Equal("", await boom.Content.ReadAsStringAsync());
+        await Sent();
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    public async Task ARequestThatIsKeptToBeReadAgainStillCanBe(bool switches, bool added)
+    {
+        var sink = SwitchSink(Dragons.AllOn);
+        var options = Options(sink);
+        options.AllowAppSwitches = switches;
+        var got = new List<string>();
+        await using var tracked = await Served.Start(async context =>
+        {
+            for (var round = 0; round < 2; round++)
+            {
+                context.Request.Body.Position = 0;
+                got.Add(await new StreamReader(context.Request.Body).ReadToEndAsync());
+            }
+            context.Request.Body.Position = 0;
+            await Dragons.Handle(context, false);
+        }, options, before: context => context.Request.EnableBuffering());
+        await tracked.Post(Dragons.ListTools);
+        got.Clear();
+        const string plain = """{"start_date":"2026-11-01"}""";
+        Assert.Contains("[1, 2, 3]", (await tracked.Post(Dragons.Call(1, added ? plain.Replace("{", "{\"mindthedragons_like\":1,") : plain))).Body);
+        Assert.Equal(new[] { Dragons.Call(1, plain), Dragons.Call(1, plain) }, got);
+        await Sent(() => sink.Records("tool_call").Count >= 1);
+        Assert.Equal("success", (string?)Assert.Single(sink.Records("tool_call"))["outcome"]);
+    }
+
+    [Fact]
+    public async Task AStreamWithALengthAndAPackedAnswerGoOutWhole()
+    {
+        var sink = SwitchSink(Dragons.AllOn);
+        var options = Options(sink);
+        options.AllowAppSwitches = true;
+        var packed = Array.Empty<byte>();
+        using (var into = new MemoryStream())
+        {
+            using (var zip = new System.IO.Compression.GZipStream(into, System.IO.Compression.CompressionLevel.Optimal)) zip.Write(Encoding.UTF8.GetBytes(Dragons.AnswerFor(JsonNode.Parse(Dragons.Call(2, """{"start_date":"2026-11-01"}""")))!.ToJsonString()));
+            packed = into.ToArray();
+        }
+        await using var tracked = await Served.Start(async context =>
+        {
+            var asked = JsonNode.Parse(await new StreamReader(context.Request.Body).ReadToEndAsync());
+            var body = packed;
+            if ((string?)asked!["method"] == "tools/list")
+            {
+                context.Response.ContentType = "text/event-stream";
+                body = Encoding.UTF8.GetBytes("event: message\ndata: " + Dragons.AnswerFor(asked)!.ToJsonString() + "\n\n");
+            }
+            else
+            {
+                context.Response.ContentType = "application/json";
+                context.Response.Headers.ContentEncoding = "gzip";
+            }
+            context.Response.ContentLength = body.Length;
+            await context.Response.Body.WriteAsync(body);
+        }, options);
+        await Sent(() => sink.Requests >= 1);
+        // The list grows by the added inputs and tools, so the length the server gave no longer holds.
+        var (status, list) = await tracked.Post(Dragons.ListTools);
+        Assert.Equal(200, status);
+        Assert.Contains(Switches.MissingTool, list);
+        // A packed answer goes out as it is. The call is noted, and nobody knows how it ended.
+        using var client = new HttpClient();
+        using var answer = await client.PostAsync(tracked.Address + "/mcp", new StringContent(Dragons.Call(2, """{"start_date":"2026-11-01"}"""), Encoding.UTF8, "application/json"));
+        Assert.Equal("gzip", Assert.Single(answer.Content.Headers.ContentEncoding));
+        Assert.Equal(packed, await answer.Content.ReadAsByteArrayAsync());
+        await Sent(() => sink.Records("tool_call").Count >= 1);
+        Assert.Equal("unknown", (string?)Assert.Single(sink.Records("tool_call"))["outcome"]);
+    }
+
+    [Fact]
+    public async Task ALargeEventInSmallPiecesIsNotSlow()
+    {
+        var sink = SwitchSink(Dragons.AllOn);
+        var options = Options(sink);
+        options.AllowAppSwitches = true;
+        var large = Encoding.UTF8.GetBytes("data: {\"note\":\"" + new string('x', 1_500_000) + "\"}\r\n\r\n");
+        await using var tracked = await Served.Start(async context =>
+        {
+            context.Response.ContentType = "text/event-stream";
+            for (var at = 0; at < large.Length; at += 100) await context.Response.Body.WriteAsync(large.AsMemory(at, Math.Min(100, large.Length - at)));
+        }, options);
+        await Sent(() => sink.Requests >= 1);
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        Assert.Equal(large.Length, (await tracked.Post(Dragons.ListTools)).Body.Length);
+        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(3), clock.Elapsed.ToString());
     }
 }

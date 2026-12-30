@@ -276,8 +276,9 @@ public sealed partial class Recorder
     private static readonly Regex PauseTime = new(@"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})\z", RegexOptions.CultureInvariant);
 
     // One client for all recorders. Its connections are made anew every few minutes, so that a
-    // server that runs for months still finds the service after its address changed.
-    private static readonly HttpClient SharedClient = new(new SocketsHttpHandler { PooledConnectionLifetime = TimeSpan.FromMinutes(5) });
+    // server that runs for months still finds the service after its address changed. It adds no
+    // headers of a trace to a request: those could carry what the customer's code put into them.
+    private static readonly HttpClient SharedClient = new(new SocketsHttpHandler { PooledConnectionLifetime = TimeSpan.FromMinutes(5), ActivityHeadersPropagator = null });
     private static readonly object AllLock = new();
     private static readonly List<Recorder> AllRecorders = new();
 
@@ -287,9 +288,9 @@ public sealed partial class Recorder
     private readonly string _settingsAddress;
     private readonly TimeSpan _timeout;
     private readonly HttpClient _client;
-    private readonly bool _noValues;
-    private readonly bool _noRealIds;
-    private readonly bool _noAddress;
+    private bool _noValues;
+    private bool _noRealIds;
+    private bool _noAddress;
     private readonly byte[] _idSecret;
     private readonly Func<DateTimeOffset> _now;
     private readonly bool _auto;
@@ -350,6 +351,18 @@ public sealed partial class Recorder
     }
 
     internal bool NoValues => _noValues;
+
+    /// <summary>Two servers can share one recorder. What either of them never wants sent is never sent for both.</summary>
+    internal void Restrict(bool noValues, bool noRealIds, bool noAddress)
+    {
+        lock (_lock)
+        {
+            _noValues |= noValues;
+            _noRealIds |= noRealIds;
+            _noAddress |= noAddress;
+            if (_noAddress) _reachedAt = "";
+        }
+    }
 
     internal string Key => _key;
 
@@ -774,7 +787,7 @@ public sealed partial class Recorder
     // through the filter for secrets.
     private JsonArray? ValuesOf(Queued item)
     {
-        if (item.Given is null || item.GivenOrder is null || item.Given.Count == 0 || !SettingsAreFresh()) return null;
+        if (_noValues || item.Given is null || item.GivenOrder is null || item.Given.Count == 0 || !SettingsAreFresh()) return null;
         if (!_turnedOn.TryGetValue(item.Facts.Tool, out var modes) || modes.Count == 0) return null;
         JsonArray? values = null;
         foreach (var name in item.GivenOrder)
@@ -1063,7 +1076,7 @@ public sealed partial class Recorder
         {
             if (Interlocked.Exchange(ref _started, 1) == 0)
             {
-                _ = Task.Run(async () =>
+                Work.Apart(async () =>
                 {
                     await foreach (var _ in _wake.Reader.ReadAllAsync().ConfigureAwait(false)) await FlushAsync().ConfigureAwait(false);
                 });
@@ -1140,7 +1153,7 @@ public sealed partial class Recorder
         List<(string Name, string Value, string Real)> names;
         lock (_lock)
         {
-            var fresh = SettingsAreFresh();
+            var fresh = SettingsAreFresh() && !_noValues;
             bool withIntent = _intentOn && fresh, withModel = _modelOn && fresh, withLike = _likeOn && fresh, withErrors = _errorsOn && fresh;
             foreach (var item in batch)
             {

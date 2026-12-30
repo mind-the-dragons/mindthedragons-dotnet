@@ -87,7 +87,7 @@ public class HatchlingOptions
 public static class Hatchling
 {
     /// <summary>The version of this Hatchling.</summary>
-    public const string Version = "0.1.0";
+    public const string Version = "0.1.1";
 
     /// <summary>
     /// Wraps the stream a server gets its messages from and the stream it answers on, for a server
@@ -177,52 +177,66 @@ internal sealed class Note
 /// <summary>The Hatchling's own line of work. One piece runs after the other, away from the server's own work.</summary>
 internal static class Work
 {
-    // At most this many pieces of work wait. Past that, new ones are dropped.
+    // At most this many pieces of work wait, and at most this many bytes of requests and answers
+    // with them. Past that, new ones are dropped.
     private const int MaxWaiting = 2000;
+    internal const long MaxWaitingBytes = 32 * 1024 * 1024;
 
-    private static readonly Channel<Func<Task>> Waiting = Channel.CreateBounded<Func<Task>>(new BoundedChannelOptions(MaxWaiting) { FullMode = BoundedChannelFullMode.DropWrite, SingleReader = true });
+    private static readonly Channel<(Func<Task> Job, long Size)> Waiting = Channel.CreateBounded<(Func<Task>, long)>(new BoundedChannelOptions(MaxWaiting) { SingleReader = true });
     private static int _started;
+    private static long _waitingBytes;
 
-    /// <summary>Hands a piece of work over. Fast, and never blocks: when too much waits, the work is dropped.</summary>
-    internal static void Later(Func<Task> job)
+    /// <summary>
+    /// Runs our own work away from the request that is under way. Nothing that travels with that
+    /// request comes along, such as its trace, its user or what its code noted.
+    /// </summary>
+    internal static void Apart(Func<Task> work) => ThreadPool.UnsafeQueueUserWorkItem(static given => _ = ((Func<Task>)given!)(), work);
+
+    /// <summary>
+    /// Hands a piece of work over. Fast, and never blocks. "size" is how many bytes the work holds
+    /// on to. When too much waits, the work is dropped, and it returns false.
+    /// </summary>
+    internal static bool Later(long size, Func<Task> job)
     {
         try
         {
-            if (Interlocked.Exchange(ref _started, 1) == 0)
-            {
-                _ = Task.Run(async () =>
-                {
-                    await foreach (var next in Waiting.Reader.ReadAllAsync().ConfigureAwait(false))
-                    {
-                        // A problem in our code must never reach the customer's server.
-                        try
-                        {
-                            await next().ConfigureAwait(false);
-                        }
-                        catch (Exception)
-                        {
-                        }
-                    }
-                });
-            }
-            Waiting.Writer.TryWrite(job);
+            if (Interlocked.Exchange(ref _started, 1) == 0) Apart(RunAsync);
+            if (Interlocked.Add(ref _waitingBytes, size) <= MaxWaitingBytes && Waiting.Writer.TryWrite((job, size))) return true;
+            Interlocked.Add(ref _waitingBytes, -size);
         }
         catch (Exception)
         {
         }
+        return false;
     }
 
-    internal static void Later(Action job) => Later(() =>
+    internal static bool Later(long size, Action job) => Later(size, () =>
     {
         job();
         return Task.CompletedTask;
     });
 
+    private static async Task RunAsync()
+    {
+        await foreach (var (job, size) in Waiting.Reader.ReadAllAsync().ConfigureAwait(false))
+        {
+            // A problem in our code must never reach the customer's server.
+            try
+            {
+                await job().ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+            }
+            Interlocked.Add(ref _waitingBytes, -size);
+        }
+    }
+
     /// <summary>Waits until the work that waits now is done.</summary>
     internal static async Task DrainAsync()
     {
         var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        Later(() => done.TrySetResult());
+        for (var round = 0; round < 100 && !Later(0, () => done.TrySetResult()); round++) await Task.Delay(50).ConfigureAwait(false);
         await Task.WhenAny(done.Task, Task.Delay(TimeSpan.FromSeconds(30))).ConfigureAwait(false);
     }
 }
@@ -279,7 +293,11 @@ internal sealed class Core
         lock (TrackedLock)
         {
             var id = options.Endpoint + "\n" + options.Key;
-            if (Tracked.TryGetValue(id, out var known)) return known;
+            if (Tracked.TryGetValue(id, out var known))
+            {
+                known.Restrict(options.NeverSendValues, options.NeverSendRealIds, options.NeverSendAddress);
+                return known;
+            }
             var recorder = new Recorder(new RecorderOptions
             {
                 Key = options.Key, Endpoint = options.Endpoint, IdSecret = options.IdSecret, NeverSendValues = options.NeverSendValues,
@@ -298,7 +316,7 @@ internal sealed class Core
     {
         try
         {
-            if (Switches && Recorder.RefreshIsDue()) Work.Later(Recorder.RefreshAsync);
+            if (Switches && Recorder.RefreshIsDue()) Work.Later(0, Recorder.RefreshAsync);
         }
         catch (Exception)
         {

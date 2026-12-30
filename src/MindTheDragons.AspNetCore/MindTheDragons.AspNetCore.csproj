@@ -11,7 +11,7 @@
     <RootNamespace>MindTheDragons</RootNamespace>
 
     <PackageId>MindTheDragons.AspNetCore</PackageId>
-    <Version>0.1.0</Version>
+    <Version>0.1.1</Version>
     <Authors>Mind the Dragons</Authors>
     <Description>The Mind the Dragons Hatchling for MCP servers on ASP.NET Core. One line shows the owner of an MCP server how AI apps use its tools.</Description>
     <PackageProjectUrl>https://mindthedragons.com</PackageProjectUrl>

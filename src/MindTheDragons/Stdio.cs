@@ -72,7 +72,7 @@ internal sealed class StdioSession
                 }
                 if (noted is not null && noted.Waits(_core.Recorder.Listed())) lock (_lock) _held.Add(noted);
             }
-            Work.Later(() => SawRequest(text, noted, started));
+            Work.Later(text.Length, () => SawRequest(text, noted, started));
             return handed;
         }
         catch (Exception)
@@ -138,7 +138,7 @@ internal sealed class StdioSession
                     _held = still;
                 }
             }
-            Work.Later(() => SawAnswer(kept, finished));
+            Work.Later(kept.Length, () => SawAnswer(kept, finished));
             return handed;
         }
         catch (Exception)

@@ -258,7 +258,26 @@ internal static class Filters
         return result.ToString();
     }
 
-    // Reads full-width letters and digits as the ordinary ones, and every kind of space as a plain space.
+    // Writes a text the way the patterns expect it, so that a number or an address cannot pass
+    // because of the characters it is written with: full-width letters, signs and digits and Arabic
+    // digits become the ordinary ones, every hyphen and dash becomes "-", and characters that nobody
+    // sees are left out. With "spaces", every kind of space becomes a plain space.
+    private static string PlainSigns(string text, bool spaces)
+    {
+        var plain = new StringBuilder(text.Length);
+        foreach (var sign in text)
+        {
+            if (sign is '\u00ad' or '\u200b' or '\u2060' or '\ufeff') continue;
+            if (sign >= 0xFF01 && sign <= 0xFF5E) plain.Append((char)(sign - 0xFEE0));
+            else if (sign >= 0x0660 && sign <= 0x0669) plain.Append((char)(sign - 0x0660 + '0'));
+            else if (sign >= 0x06F0 && sign <= 0x06F9) plain.Append((char)(sign - 0x06F0 + '0'));
+            else if ((sign >= 0x2010 && sign <= 0x2015) || sign == 0x2212) plain.Append('-');
+            else plain.Append(spaces && SpaceLike(sign) ? ' ' : sign);
+        }
+        return plain.ToString();
+    }
+
+    // The same for the name of a model: full-width signs and dashes, or every kind of space.
     private static string Plain(string text, bool spaces, bool dashes = false)
     {
         var signs = text.ToCharArray();
@@ -280,7 +299,7 @@ internal static class Filters
     internal static string SafeValue(string name, string value)
     {
         if (PrivateName(name) || !IsWhole(value)) return "";
-        var text = ManySpaces.Replace(Plain(CutCharacters(value, MaxLookedAt), spaces: true), " ").Trim(' ');
+        var text = ManySpaces.Replace(PlainSigns(CutCharacters(value, MaxLookedAt), spaces: true), " ").Trim(' ');
         if (text.Length == 0) return "";
         if (AddressWithPassword.IsMatch(text)) return "";
         // Every link is cut down to what cannot hold a secret. The rules below see only what is left of it.
@@ -293,6 +312,7 @@ internal static class Filters
         // What passed the rules above can still be a sign-in made of plain letters. The word after
         // "Basic" or "Bearer" is left out unless it is an ordinary word, and so is a word given with "=".
         text = GivenSecret.Replace(WithoutSignIn(text), "${1}=" + LeftOut);
+        text = BankAccount.Replace(text, "[number]");
         text = SocialSec.Replace(EmailInText.Replace(text, "[email]"), "[number]");
         var result = new StringBuilder();
         var last = 0;
@@ -344,8 +364,8 @@ internal static class Filters
     internal static string SafeReason(string reason)
     {
         if (!IsWhole(reason)) return "";
-        var text = DirectionMarks.Replace(Plain(CutCharacters(reason, MaxLookedAt), spaces: false), "");
-        text = ManySpaces.Replace(Plain(text, spaces: true), " ").Trim(' ');
+        var text = DirectionMarks.Replace(PlainSigns(CutCharacters(reason, MaxLookedAt), spaces: false), "");
+        text = ManySpaces.Replace(PlainSigns(text, spaces: true), " ").Trim(' ');
         foreach (Match found in NamedSecret.Matches(text)) if (HasDigitAndLength(found.Groups[1].Value)) return "";
         text = BankAccount.Replace(LinkWithPath.Replace(text, "$1/…"), "[number]");
         if (SpeaksOfSignIn.IsMatch(text))

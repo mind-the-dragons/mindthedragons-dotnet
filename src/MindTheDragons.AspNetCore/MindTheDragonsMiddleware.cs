@@ -156,9 +156,17 @@ internal sealed class Tracker
 
     // Reads the request before the server runs, with the switches allowed. The server reads the
     // request too, so this adds no waiting. A request that is too large is handed on as it arrived.
+    // A body that can be read again, because it is kept in memory or in a file, stays in its place
+    // unless a switch changed it.
     private static async Task ReadFirstAsync(HttpRequest request, WebExchange exchange)
     {
         var from = request.Body;
+        var start = from.CanSeek ? from.Position : -1;
+        void HandOn(byte[] first)
+        {
+            if (start >= 0) from.Position = start;
+            else request.Body = new JoinedStream(first, from);
+        }
         var read = new MemoryStream();
         var chunk = new byte[16 * 1024];
         try
@@ -171,7 +179,8 @@ internal sealed class Tracker
                     var body = read.ToArray();
                     var next = exchange.Prepare(body);
                     if (next is not null && request.ContentLength is not null) request.ContentLength = next.Length;
-                    request.Body = new JoinedStream(next ?? body, null);
+                    if (next is null && start >= 0) from.Position = start;
+                    else request.Body = new MemoryStream(next ?? body, writable: false);
                     return;
                 }
                 read.Write(chunk, 0, count);
@@ -180,11 +189,11 @@ internal sealed class Tracker
         catch (Exception)
         {
             exchange.TooLarge();
-            request.Body = new JoinedStream(read.ToArray(), from);
+            HandOn(read.ToArray());
             throw;
         }
         exchange.TooLarge();
-        request.Body = new JoinedStream(read.ToArray(), from);
+        HandOn(read.ToArray());
     }
 }
 
@@ -225,13 +234,17 @@ internal sealed class TrackedAnswer : Stream, IHttpResponseBodyFeature, IAnswerS
 
     bool IAnswerSink.HasLength => _context.Response.ContentLength is not null;
 
-    void IAnswerSink.SetLength(long length) => _context.Response.ContentLength = length;
+    void IAnswerSink.SetLength(long? length) => _context.Response.ContentLength = length;
 
     // ---- What the server writes to ----
 
     public Stream Stream => this;
 
-    public PipeWriter Writer => _writer ??= PipeWriter.Create(this, new StreamPipeWriterOptions(leaveOpen: true));
+    public PipeWriter Writer => _writer ??= PipeWriter.Create(new WriterStream(this), new StreamPipeWriterOptions(leaveOpen: true));
+
+    // What the server wrote to the writer goes out before what it writes to the stream after it.
+    private ValueTask WriterFirstAsync(CancellationToken cancellationToken) =>
+        _writer is { UnflushedBytes: > 0 } writer ? new ValueTask(writer.FlushAsync(cancellationToken).AsTask()) : default;
 
     public void DisableBuffering() => _prior.DisableBuffering();
 
@@ -245,6 +258,7 @@ internal sealed class TrackedAnswer : Stream, IHttpResponseBodyFeature, IAnswerS
 
     public async Task SendFileAsync(string path, long offset, long? count, CancellationToken cancellationToken = default)
     {
+        await WriterFirstAsync(cancellationToken).ConfigureAwait(false);
         Exchange.Begin();
         await Exchange.ReleaseAsync(cancellationToken).ConfigureAwait(false);
         await _prior.SendFileAsync(path, offset, count, cancellationToken).ConfigureAwait(false);
@@ -256,44 +270,76 @@ internal sealed class TrackedAnswer : Stream, IHttpResponseBodyFeature, IAnswerS
         await _prior.CompleteAsync().ConfigureAwait(false);
     }
 
-    /// <summary>The server has finished. What it wrote and is still held goes out now.</summary>
+    /// <summary>
+    /// The server has finished. What it wrote and is still held goes out now. When it threw instead,
+    /// nothing more goes out: what answers the exception starts with a clean answer.
+    /// </summary>
     internal async Task FinishAsync(bool completed)
     {
         if (_finished) return;
         _finished = true;
-        if (_writer is not null)
-        {
-            try
-            {
-                await _writer.FlushAsync().ConfigureAwait(false);
-            }
-            catch (InvalidOperationException)
-            {
-                // The server closed the writer itself. Then everything was already written.
-            }
-        }
-        if (completed) await Exchange.SendAsync(CancellationToken.None).ConfigureAwait(false);
+        if (!completed) return;
+        await WriterFirstAsync(CancellationToken.None).ConfigureAwait(false);
+        await Exchange.SendAsync(CancellationToken.None).ConfigureAwait(false);
     }
 
-    public override void Write(byte[] buffer, int offset, int count) => Exchange.WriteAsync(buffer.AsMemory(offset, count), CancellationToken.None).AsTask().GetAwaiter().GetResult();
+    public override void Write(byte[] buffer, int offset, int count) => WriteAsync(buffer.AsMemory(offset, count), CancellationToken.None).AsTask().GetAwaiter().GetResult();
 
-    public override void Write(ReadOnlySpan<byte> buffer) => Exchange.WriteAsync(buffer.ToArray(), CancellationToken.None).AsTask().GetAwaiter().GetResult();
+    public override void Write(ReadOnlySpan<byte> buffer) => WriteAsync(buffer.ToArray(), CancellationToken.None).AsTask().GetAwaiter().GetResult();
 
-    public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) => Exchange.WriteAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+    public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) => WriteAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
 
-    public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) => Exchange.WriteAsync(buffer, cancellationToken);
+    public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        await WriterFirstAsync(cancellationToken).ConfigureAwait(false);
+        await Exchange.WriteAsync(buffer, cancellationToken).ConfigureAwait(false);
+    }
 
     public override void Flush()
     {
+        WriterFirstAsync(CancellationToken.None).AsTask().GetAwaiter().GetResult();
         Exchange.Begin();
         if (!Exchange.HoldsStart) _prior.Stream.Flush();
     }
 
-    public override Task FlushAsync(CancellationToken cancellationToken)
+    public override async Task FlushAsync(CancellationToken cancellationToken)
+    {
+        await WriterFirstAsync(cancellationToken).ConfigureAwait(false);
+        await PassFlushAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    internal Task PassFlushAsync(CancellationToken cancellationToken)
     {
         Exchange.Begin();
         return Exchange.HoldsStart ? Task.CompletedTask : _prior.Stream.FlushAsync(cancellationToken);
     }
+
+    public override bool CanRead => false;
+    public override bool CanSeek => false;
+    public override bool CanWrite => true;
+    public override long Length => throw new NotSupportedException();
+    public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+    public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+    public override void SetLength(long value) => throw new NotSupportedException();
+}
+
+/// <summary>Where the answer's writer sends what the server wrote to it.</summary>
+internal sealed class WriterStream : Stream
+{
+    private readonly TrackedAnswer _answer;
+
+    internal WriterStream(TrackedAnswer answer) => _answer = answer;
+
+    public override void Write(byte[] buffer, int offset, int count) => _answer.Exchange.WriteAsync(buffer.AsMemory(offset, count), CancellationToken.None).AsTask().GetAwaiter().GetResult();
+
+    public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) => _answer.Exchange.WriteAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+    public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) => _answer.Exchange.WriteAsync(buffer, cancellationToken);
+
+    public override void Flush() => _answer.PassFlushAsync(CancellationToken.None).GetAwaiter().GetResult();
+
+    public override Task FlushAsync(CancellationToken cancellationToken) => _answer.PassFlushAsync(cancellationToken);
 
     public override bool CanRead => false;
     public override bool CanSeek => false;
@@ -310,6 +356,8 @@ internal sealed class KeptStream : Stream
 {
     private readonly Stream _from;
     private readonly WebExchange _exchange;
+    // How much of the body was copied. A body that can be read again is copied once.
+    private long _copied;
 
     internal KeptStream(Stream from, WebExchange exchange)
     {
@@ -317,34 +365,40 @@ internal sealed class KeptStream : Stream
         _exchange = exchange;
     }
 
+    private long At() => _from.CanSeek ? _from.Position : _copied;
+
+    private void Keep(long at, ReadOnlySpan<byte> piece)
+    {
+        if (at > _copied || at + piece.Length <= _copied) return;
+        _exchange.Took(piece[(int)(_copied - at)..]);
+        _copied = at + piece.Length;
+    }
+
     public override int Read(byte[] buffer, int offset, int count)
     {
+        var at = At();
         var read = _from.Read(buffer, offset, count);
-        if (read > 0) _exchange.Took(buffer.AsSpan(offset, read));
+        Keep(at, buffer.AsSpan(offset, read));
         return read;
     }
 
-    public override async Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
-    {
-        var read = await _from.ReadAsync(buffer.AsMemory(offset, count), cancellationToken).ConfigureAwait(false);
-        if (read > 0) _exchange.Took(buffer.AsSpan(offset, read));
-        return read;
-    }
+    public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
 
     public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
     {
+        var at = At();
         var read = await _from.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
-        if (read > 0) _exchange.Took(buffer.Span[..read]);
+        Keep(at, buffer.Span[..read]);
         return read;
     }
 
     public override bool CanRead => true;
-    public override bool CanSeek => false;
+    public override bool CanSeek => _from.CanSeek;
     public override bool CanWrite => false;
     public override long Length => _from.Length;
-    public override long Position { get => _from.Position; set => throw new NotSupportedException(); }
+    public override long Position { get => _from.Position; set => _from.Position = value; }
     public override void Flush() { }
-    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+    public override long Seek(long offset, SeekOrigin origin) => _from.Seek(offset, origin);
     public override void SetLength(long value) => throw new NotSupportedException();
     public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
 }
@@ -353,11 +407,11 @@ internal sealed class KeptStream : Stream
 internal sealed class JoinedStream : Stream
 {
     private readonly byte[] _first;
-    private readonly Stream? _rest;
+    private readonly Stream _rest;
 
     private int _at;
 
-    internal JoinedStream(byte[] first, Stream? rest)
+    internal JoinedStream(byte[] first, Stream rest)
     {
         _first = first;
         _rest = rest;
@@ -374,7 +428,7 @@ internal sealed class JoinedStream : Stream
     public override int Read(byte[] buffer, int offset, int count)
     {
         if (_at < _first.Length) return Hand(buffer.AsSpan(offset, count));
-        return _rest?.Read(buffer, offset, count) ?? 0;
+        return _rest.Read(buffer, offset, count);
     }
 
     public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
@@ -382,7 +436,7 @@ internal sealed class JoinedStream : Stream
     public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
     {
         if (_at < _first.Length) return new ValueTask<int>(Hand(buffer.Span));
-        return _rest?.ReadAsync(buffer, cancellationToken) ?? new ValueTask<int>(0);
+        return _rest.ReadAsync(buffer, cancellationToken);
     }
 
     public override bool CanRead => true;

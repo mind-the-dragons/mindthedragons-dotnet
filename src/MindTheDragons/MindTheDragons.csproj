@@ -10,7 +10,7 @@
     <NoWarn>$(NoWarn);CS1591</NoWarn>
 
     <PackageId>MindTheDragons</PackageId>
-    <Version>0.1.0</Version>
+    <Version>0.1.1</Version>
     <Authors>Mind the Dragons</Authors>
     <Description>The Mind the Dragons Hatchling for .NET. It shows the owner of an MCP server how AI apps use its tools. No dependencies.</Description>
     <PackageProjectUrl>https://mindthedragons.com</PackageProjectUrl>
