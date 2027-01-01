@@ -24,7 +24,7 @@ For a server that is not on ASP.NET Core:
 dotnet add package MindTheDragons
 ```
 
-Your server's key and the address to send to (`Endpoint`) come from Mind the Dragons when you add your server. Keep the key in a secret named `MINDTHEDRAGONS_KEY`. Never write it into your code.
+Your server's key comes from Mind the Dragons when you add your server. The address to send to (`Endpoint`) is the same for every server: `https://ingest.mindthedragons.com`. The `https://` is required. Keep the key in a secret named `MINDTHEDRAGONS_KEY`. Never write it into your code.
 
 ## The one line
 
@@ -42,7 +42,7 @@ var app = builder.Build();
 app.UseMindTheDragons(new MindTheDragonsOptions
 {
     Key = Environment.GetEnvironmentVariable("MINDTHEDRAGONS_KEY"),
-    Endpoint = "ENDPOINT",
+    Endpoint = "https://ingest.mindthedragons.com",
 });
 
 app.MapMcp("/mcp");
@@ -63,7 +63,7 @@ var builder = Host.CreateApplicationBuilder(args);
 var (input, output) = Hatchling.TrackStdio(Console.OpenStandardInput(), Console.OpenStandardOutput(), new HatchlingOptions
 {
     Key = Environment.GetEnvironmentVariable("MINDTHEDRAGONS_KEY"),
-    Endpoint = "ENDPOINT",
+    Endpoint = "https://ingest.mindthedragons.com",
 });
 
 // The official MCP package: give it the pair in the place of standard input and output.
@@ -113,7 +113,7 @@ Optional, and recommended. With it you can see the numbers for one user, one acc
 app.UseMindTheDragons(new MindTheDragonsOptions
 {
     Key = Environment.GetEnvironmentVariable("MINDTHEDRAGONS_KEY"),
-    Endpoint = "ENDPOINT",
+    Endpoint = "https://ingest.mindthedragons.com",
     Identify = context => new Identity
     {
         User = context.User.FindFirst("sub")?.Value, // where your sign-in keeps the user
@@ -177,7 +177,7 @@ For a server the one line does not cover, your code tells a recorder about each 
 var recorder = new Recorder(new RecorderOptions
 {
     Key = Environment.GetEnvironmentVariable("MINDTHEDRAGONS_KEY"),
-    Endpoint = "ENDPOINT",
+    Endpoint = "https://ingest.mindthedragons.com",
     Tools = tools,
 });
 
@@ -198,7 +198,7 @@ recorder.Record(new Call
 | Setting | What it does |
 |---|---|
 | `Key` | The key for this server. With no key the Hatchling does nothing. |
-| `Endpoint` | The address records are sent to. With no address the Hatchling does nothing. |
+| `Endpoint` | The address records are sent to: `https://ingest.mindthedragons.com`. With no address the Hatchling does nothing. |
 | `Tools` | Your server's tool definitions, as it lists them. Optional: without it they are read from the server's own answers to `tools/list`. |
 | `Path` | On ASP.NET Core: only requests to this path are looked at. Default: paths that end in `/mcp`, and requests that an AI app marks as MCP in their headers. |
 | `Identify` | Says who a call is for. |
