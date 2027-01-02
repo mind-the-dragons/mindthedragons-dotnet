@@ -238,6 +238,13 @@ internal static class Observe
         return (client, null, null);
     }
 
+    /// <summary>
+    /// The name of the model that made a call. An app that names its model on the call itself knows
+    /// it for certain, so that name goes before the one the agent wrote. Only that name is read.
+    /// </summary>
+    internal static object? ModelSaid(JsonElement parameters, object? written) =>
+        parameters.Object("_meta").Object("x-codex-turn-metadata").Text("model") is { Length: <= 1024 } named && named.Trim().Length > 0 ? named : written;
+
     // Reads MCP's own way for a server to say "this is a long job": the answer is a task, not the
     // tool's result. Null for any other answer.
     private static string? TaskOutcome(JsonElement result)
@@ -519,6 +526,7 @@ internal static class Observe
                 taken.TryGetValue("model", out facts.ModelText);
                 taken.TryGetValue("like", out facts.LikeText);
             }
+            facts.ModelText = ModelSaid(seen.Params, facts.ModelText);
         }
         recorder.Record(facts);
         return true;

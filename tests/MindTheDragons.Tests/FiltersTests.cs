@@ -5,6 +5,18 @@ namespace MindTheDragons.Tests;
 
 public class FiltersTests
 {
+    [Theory]
+    [InlineData("""{"_meta":{"x-codex-turn-metadata":{"model":"gpt-6.3-astra"}}}""", "gpt-6.3-astra")]
+    [InlineData("""{"_meta":{"x-codex-turn-metadata":{"model":" "}}}""", "written")]
+    [InlineData("""{"_meta":{"x-codex-turn-metadata":{"model":5}}}""", "written")]
+    [InlineData("""{"_meta":"text"}""", "written")]
+    [InlineData("{}", "written")]
+    public void TheModelAnAppNamesOnTheCallGoesFirst(string parameters, string want)
+    {
+        using var read = JsonDocument.Parse(parameters);
+        Assert.Equal(want, Observe.ModelSaid(read.RootElement, "written"));
+    }
+
     [Fact]
     public void ValuesAgainstTheSharedCases()
     {

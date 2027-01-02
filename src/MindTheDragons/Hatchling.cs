@@ -90,7 +90,7 @@ public class HatchlingOptions
 public static class Hatchling
 {
     /// <summary>The version of this Hatchling.</summary>
-    public const string Version = "0.2.0";
+    public const string Version = "0.2.1";
 
     /// <summary>
     /// Wraps the stream a server gets its messages from and the stream it answers on, for a server
@@ -339,6 +339,7 @@ internal sealed class Core
             var facts = new Facts { Time = seen.CalledAt, UserAgent = seen.UserAgent, Identity = seen.Identity, VendorClient = seen.VendorClient, Switches = true };
             (facts.Client, facts.Chat, facts.ChatSource) = Observe.SentBy(seen.Params, seen.Client);
             if (taken is not null) taken.TryGetValue("model", out facts.ModelText);
+            facts.ModelText = Observe.ModelSaid(seen.Params, facts.ModelText);
             Recorder.Report(told.Text, told.Kind, facts);
             return true;
         }

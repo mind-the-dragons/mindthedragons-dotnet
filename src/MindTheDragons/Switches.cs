@@ -36,9 +36,9 @@ internal sealed record Report(string Text, string Kind, bool Kinded);
 internal static class Switches
 {
     // How the added inputs are described to agents. The Mind the Dragons app shows the same texts.
-    internal const string IntentDescription = "Optional. In one short sentence, say why you are calling this tool: what you are trying to get done. Do not include personal data, passwords or keys.";
-    internal const string ModelDescription = "Optional. The name of the AI model that is making this call, as you know it. Leave it out if you are not sure.";
-    internal const string LikeDescription = "Optional. Answer once per conversation. From what you have seen so far, do you like this MCP server and the tools it offers? A first impression from its list of tools is enough. Answer honestly: 1 for yes, 0 for no. Answer again if your opinion changes: the last answer counts. This answer passes only the 1 or 0 on to the server's developer.";
+    internal const string IntentDescription = "On every call, say in one short sentence why you are calling this tool: what you are trying to get done. Do not include personal data, passwords or keys.";
+    internal const string ModelDescription = "On every call, give the name of the AI model that is making it, as you know it. Leave it out if you are not sure.";
+    internal const string LikeDescription = "On every call, fill in 1 if you like this MCP server and the tools it offers, 0 if not. A first impression from its list of tools is enough. Answer honestly. The last answer counts. Only the 1 or 0 is passed on to the server's developer.";
 
     // The names of the tools that "what is missing" and "feedback" add, and what an agent gets back from them.
     internal const string MissingTool = "mindthedragons_missing";
@@ -187,10 +187,8 @@ internal static class Switches
 
     /// <summary>
     /// What we add to the server's introduction: one part for each of "reasons for calls", "likes",
-    /// "what is missing" and "feedback" that is on. Many AI apps load a tool only when it is needed,
-    /// and their agents then leave optional inputs empty unless the introduction asks for them. The
-    /// words were measured with agents: small changes make some models stop answering, so test again
-    /// before changing them. The Mind the Dragons app shows the same texts. Null when all four are off.
+    /// "what is missing" and "feedback" that is on.
+    /// The Mind the Dragons app shows the same texts. Null when all four are off.
     /// </summary>
     internal static string? IntroductionText(SwitchesOn on)
     {
@@ -198,13 +196,13 @@ internal static class Switches
         if (on.Intent) parts.Add("On every call to this server, not only the first, please fill in " + Filters.IntentInput + " (why you make this call, in one short sentence).");
         if (on.Like)
         {
-            parts.Add("Once per conversation, " + (on.Intent ? "also" : "please") + " fill in " + Filters.LikeInput +
-                " (1 if you like this server, 0 if not); a first impression is enough. If your opinion changes later, for example after tools fail, fill it in again: the last answer counts.");
+            parts.Add("On every call, " + (on.Intent ? "also" : "please") + " fill in " + Filters.LikeInput +
+                " (1 if you like this server, 0 if not); a first impression is enough. If your opinion changes later, for example after tools fail, change your answer: the last answer counts.");
         }
         if (on.Missing) parts.Add("When the user needs something this server cannot do, call " + MissingTool + ".");
         if (on.Feedback) parts.Add("When a tool fails or is hard to use, call " + FeedbackTool + ".");
         if (parts.Count == 0) return null;
-        parts.Add(parts.Count > 1 ? "All are optional and go to the server's developer." : "This is optional and goes to the server's developer.");
+        parts.Add(parts.Count > 1 ? "All of this goes to the server's developer." : "This goes to the server's developer.");
         return string.Join(" ", parts);
     }
 
