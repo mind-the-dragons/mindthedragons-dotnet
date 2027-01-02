@@ -62,13 +62,13 @@ public sealed partial class Recorder
     /// Tells the recorder where to remember the switches, and reads what an earlier start knew. It
     /// is called once, when the server is given to the one line, never during a call.
     /// </summary>
-    internal void UseMemory(string? folder, string endpoint)
+    internal void UseMemory(string? folder)
     {
         try
         {
-            if (string.IsNullOrEmpty(folder) || _noValues) return;
+            if (string.IsNullOrEmpty(folder) || _noValues || !_usable) return;
             // The name holds a fingerprint of the server's key, so that it cannot be guessed and holds nothing of the key.
-            var sum = SHA256.HashData(Encoding.UTF8.GetBytes("mindthedragons-settings-v1\n" + endpoint + "\n" + _key));
+            var sum = SHA256.HashData(Encoding.UTF8.GetBytes("mindthedragons-settings-v1\n" + _endpoint + "\n" + _key));
             lock (_lock)
             {
                 _memoryFile = Path.Combine(folder, "switches-" + Convert.ToHexString(sum, 0, 16).ToLowerInvariant() + ".json");

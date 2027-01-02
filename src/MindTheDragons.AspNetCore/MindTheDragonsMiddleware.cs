@@ -1,6 +1,6 @@
 // The one line for an MCP server on ASP.NET Core:
 //
-//     app.UseMindTheDragons(new MindTheDragonsOptions { Key = ..., Endpoint = "..." });
+//     app.UseMindTheDragons(new MindTheDragonsOptions { Key = ... });
 //
 // It works with any MCP server that ASP.NET Core serves, whichever package it is made with. It
 // passes every request and every answer on as it is and keeps a copy of what went by. Reading
@@ -35,13 +35,14 @@ public static class MindTheDragonsExtensions
 {
     /// <summary>
     /// Has Mind the Dragons look at the MCP requests of this app. Put it before the line that maps
-    /// your MCP server, and after your sign-in. With no key or no endpoint it does nothing.
+    /// your MCP server, and after your sign-in. With no key, or with an endpoint that is not a
+    /// web address, it does nothing.
     /// </summary>
     public static IApplicationBuilder UseMindTheDragons(this IApplicationBuilder app, MindTheDragonsOptions options)
     {
         try
         {
-            if (app is null || options is null || string.IsNullOrEmpty(options.Key) || string.IsNullOrEmpty(options.Endpoint)) return app!;
+            if (app is null || options is null || !Core.CanSend(options)) return app!;
             var tracker = new Tracker(new Core(options), options);
             return app.Use(next => context => tracker.InvokeAsync(context, next));
         }

@@ -16,6 +16,7 @@ internal sealed class Sink : HttpMessageHandler
     private static int _count;
     private readonly object _lock = new();
     public readonly List<string> Methods = new();
+    public readonly List<string> Addresses = new();
     public readonly List<Dictionary<string, string>> Headers = new();
     public readonly List<string> Bodies = new();
     public string Answer = "{}";
@@ -30,6 +31,7 @@ internal sealed class Sink : HttpMessageHandler
         lock (_lock)
         {
             Methods.Add(request.Method.Method);
+            Addresses.Add(request.RequestUri!.ToString());
             var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (var one in request.Headers) headers[one.Key] = string.Join(",", one.Value);
             Headers.Add(headers);
@@ -82,13 +84,16 @@ internal static class Cases
     public static JsonObject Tool(string text = Sightings) => JsonNode.Parse(text)!.AsObject();
 
     /// <summary>Reads one of the lists of cases that every Hatchling and the ingest service share.</summary>
-    public static JsonElement.ArrayEnumerator Read(string name)
+    public static JsonElement.ArrayEnumerator Read(string name) => Whole(name).GetProperty("cases").EnumerateArray();
+
+    /// <summary>Reads one of the shared files as it is.</summary>
+    public static JsonElement Whole(string name)
     {
         for (var folder = new DirectoryInfo(AppContext.BaseDirectory); folder is not null; folder = folder.Parent)
         {
             foreach (var path in new[] { Path.Combine(folder.FullName, "tests", "cases", name), Path.Combine(folder.FullName, name) })
             {
-                if (File.Exists(path)) return JsonDocument.Parse(File.ReadAllText(path)).RootElement.GetProperty("cases").EnumerateArray();
+                if (File.Exists(path)) return JsonDocument.Parse(File.ReadAllText(path)).RootElement;
             }
         }
         throw new FileNotFoundException("the list of cases " + name + " was not found");

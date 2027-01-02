@@ -3,8 +3,8 @@
 // This file knows nothing about the web server the customer uses. The package for ASP.NET Core
 // hands it the bytes of the request as the server reads them and the bytes of the answer as the
 // server writes them. Everything is passed on at once, and a copy is kept. With the switches
-// allowed, an answer is held back only when it is a list of tools or the answer to a call to an
-// added tool.
+// allowed, an answer is held back only when it is a list of tools, the server's introduction or
+// the answer to a call to an added tool.
 
 using System.Text;
 using System.Text.Json;
@@ -268,7 +268,7 @@ internal sealed class WebExchange
     }
 
     // Gives one event of a stream as it goes out: byte for byte as the server wrote it, unless it
-    // is the answer to a request for the list of tools or to a call to an added tool.
+    // is the answer to a request for the list of tools or the introduction, or to a call to an added tool.
     private byte[] AdjustEvent(byte[] one)
     {
         try
@@ -333,7 +333,8 @@ internal sealed class WebExchange
 
     /// <summary>
     /// Sends an answer that was held back whole, once the server has finished: as the server wrote
-    /// it, unless it holds the answer to a request for the list of tools or to a call to an added tool.
+    /// it, unless it holds the answer to a request for the list of tools or the introduction, or to
+    /// a call to an added tool.
     /// </summary>
     internal async ValueTask SendAsync(CancellationToken cancellationToken)
     {
@@ -359,7 +360,7 @@ internal sealed class WebExchange
             var status = _sink.Status;
             var text = body.AsSpan().Trim(" \t\r\n"u8);
             if (!(_sink.ContentType ?? "").Contains("json", StringComparison.OrdinalIgnoreCase) || text.Length == 0 || _switched is null) return body;
-            // A server that refused the request lists nothing. Only the refusal of a call to an added tool is looked at.
+            // A server that refused the request lists nothing and introduces nothing. Only the refusal of a call to an added tool is looked at.
             var on = status == 200 ? _core.Recorder.Listed() : default;
             if (_switched.Adjust(text, on, _core.Tools, _core.Recorder.KnownOff) is not { } next) return body;
             if (_sink.HasLength) _sink.SetLength(next.Length);

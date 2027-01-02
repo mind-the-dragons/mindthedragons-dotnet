@@ -194,7 +194,7 @@ public class RecorderTests
         Assert.Equal(1, refusing.Requests);
         Assert.Equal(1, other.Dropped);
         // Without a key, or with an address that is not a web address, nothing is sent at all.
-        foreach (var options in new[] { new RecorderOptions { Endpoint = "https://ingest.test" }, new RecorderOptions { Key = "k", Endpoint = "file:///etc/passwd" }, new RecorderOptions { Key = "k" } })
+        foreach (var options in new[] { new RecorderOptions { Endpoint = "https://ingest.test" }, new RecorderOptions { Key = "k", Endpoint = "file:///etc/passwd" } })
         {
             var silent = new Recorder(options, auto: false);
             silent.Record(new Call { Tool = "list_sightings", Outcome = Outcome.Success });

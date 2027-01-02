@@ -114,7 +114,7 @@ public sealed class RecorderOptions
     /// <summary>The key for this server. With no key the recorder does nothing.</summary>
     public string? Key { get; set; }
 
-    /// <summary>The address records are sent to. With no address the recorder does nothing.</summary>
+    /// <summary>The address to send to. Optional: without it the usual address is used.</summary>
     public string? Endpoint { get; set; }
 
     /// <summary>The server's list of tools, exactly as it gives it to AI apps.</summary>
@@ -224,6 +224,9 @@ internal sealed class Outgoing
 internal readonly record struct SwitchesOn(bool Intent, bool Model, bool Like, bool Missing, bool Feedback)
 {
     public bool Any => Intent || Model || Like || Missing || Feedback;
+
+    /// <summary>Whether something is on that the server's introduction asks agents for.</summary>
+    public bool Introduces => Intent || Like || Missing || Feedback;
 }
 
 /// <summary>
@@ -270,6 +273,18 @@ public sealed partial class Recorder
     private const int MaxAnswerFact = 1_000_000_000;
     private const int MaxReports = 100;
 
+    /// <summary>Where records go when the customer's code gives no address. It is the same for every server.</summary>
+    internal const string DefaultEndpoint = "https://ingest.mindthedragons.com";
+
+    private const int MaxEndpoint = 500;
+
+    // A web address: "https://" or "http://" or neither, a host, a port and a path. The letters are
+    // written out in both cases, because a pattern told to ignore case also takes some signs that only look like them.
+    private static readonly Regex WebAddress = new(@"^(?:([Hh][Tt][Tt][Pp][Ss]?)://)?([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*|\[::1\])(:[0-9]{1,5})?(/[A-Za-z0-9._~%/-]*)?\z", RegexOptions.CultureInvariant);
+
+    // 1 once the log was told about an address that cannot be used, so it is said only once. Tests set it back.
+    internal static int ToldAboutEndpoint;
+
     private static readonly Regex SafeName = new(@"^[A-Za-z0-9_.$-]{1,64}\z", RegexOptions.CultureInvariant);
     private static readonly Regex SafeTool = new(@"^[A-Za-z0-9_.-]{1,128}\z", RegexOptions.CultureInvariant);
     private static readonly Regex NotPrintable = new(@"[^\x20-\x7E]", RegexOptions.CultureInvariant);
@@ -278,12 +293,14 @@ public sealed partial class Recorder
     // One client for all recorders. Its connections are made anew every few minutes, so that a
     // server that runs for months still finds the service after its address changed. It adds no
     // headers of a trace to a request: those could carry what the customer's code put into them.
-    private static readonly HttpClient SharedClient = new(new SocketsHttpHandler { PooledConnectionLifetime = TimeSpan.FromMinutes(5), ActivityHeadersPropagator = null });
+    // It follows no redirect, so the key and the records only go to the address in use.
+    private static readonly HttpClient SharedClient = new(new SocketsHttpHandler { PooledConnectionLifetime = TimeSpan.FromMinutes(5), ActivityHeadersPropagator = null, AllowAutoRedirect = false });
     private static readonly object AllLock = new();
     private static readonly List<Recorder> AllRecorders = new();
 
     private readonly string _key;
     private readonly bool _usable;
+    private readonly string? _endpoint;
     private readonly string _address;
     private readonly string _settingsAddress;
     private readonly TimeSpan _timeout;
@@ -327,12 +344,12 @@ public sealed partial class Recorder
     internal Recorder(RecorderOptions options, bool auto)
     {
         options ??= new RecorderOptions();
-        var endpoint = (options.Endpoint ?? "").TrimEnd('/');
+        _endpoint = CleanEndpoint(options.Endpoint);
         _key = options.Key ?? "";
-        // Only a web address is ever sent to.
-        _usable = _key.Length > 0 && (endpoint.StartsWith("https://", StringComparison.Ordinal) || endpoint.StartsWith("http://", StringComparison.Ordinal));
-        _address = endpoint + "/v1/records";
-        _settingsAddress = endpoint + "/v1/settings";
+        // Without a key or a usable address nothing leaves this server.
+        _usable = _key.Length > 0 && _endpoint is not null;
+        _address = _endpoint + "/v1/records";
+        _settingsAddress = _endpoint + "/v1/settings";
         _timeout = options.Timeout is { } given && given > TimeSpan.Zero ? given : TimeSpan.FromSeconds(10);
         _client = options.HttpClient ?? SharedClient;
         _noValues = options.NeverSendValues;
@@ -343,6 +360,45 @@ public sealed partial class Recorder
         _auto = auto;
         SetTools(options.Tools);
         lock (AllLock) AllRecorders.Add(this);
+    }
+
+    /// <summary>
+    /// The address to send to, made safe: "https://" is added when it is missing, "http://" becomes
+    /// "https://", and nothing given means the usual address. The key goes out with every request, so
+    /// it never travels unprotected. Only a stand-in on this same computer may be reached over "http://".
+    /// An address that cannot be used gives null: then nothing is sent, and the log says so once.
+    /// </summary>
+    internal static string? CleanEndpoint(string? given)
+    {
+        var text = (given ?? "").Trim();
+        if (text.Length == 0) return DefaultEndpoint;
+        var parts = text.Length <= MaxEndpoint ? WebAddress.Match(text) : Match.Empty;
+        var host = parts.Groups[2].Value;
+        var here = host.ToLowerInvariant() is "localhost" or "127.0.0.1" or "[::1]";
+        if (!parts.Success || (!here && !host.Contains('.')))
+        {
+            TellAboutEndpoint();
+            return null;
+        }
+        var plain = parts.Groups[1].Value.Equals("http", StringComparison.OrdinalIgnoreCase);
+        // Port 80 is the port of "http://". It means nothing once the address is "https://".
+        var port = plain && !here && parts.Groups[3].Value == ":80" ? "" : parts.Groups[3].Value;
+        return (plain && here ? "http://" : "https://") + host + port + parts.Groups[4].Value.TrimEnd('/');
+    }
+
+    // Says once, on standard error, that the address cannot be used. Standard output may be the
+    // connection to the AI app itself. What was given is never repeated: it could be the key, put
+    // in the wrong place.
+    private static void TellAboutEndpoint()
+    {
+        if (Interlocked.Exchange(ref ToldAboutEndpoint, 1) != 0) return;
+        try
+        {
+            Console.Error.WriteLine("Mind the Dragons: the \"endpoint\" setting is not a web address, so nothing is sent. Leave it out, or use " + DefaultEndpoint);
+        }
+        catch (Exception)
+        {
+        }
     }
 
     internal static List<Recorder> Everyone()

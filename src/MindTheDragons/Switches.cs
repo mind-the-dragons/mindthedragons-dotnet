@@ -7,6 +7,9 @@
 //   - While a switch is on in the app, the server's answer to "tools/list" goes out with one more
 //     optional input on each tool (reasons for calls, AI model name, likes), or with one more tool
 //     (what is missing, feedback).
+//   - While one of them other than "AI model name" is on, the server's introduction (the
+//     "instructions" in its answer to "initialize" or "server/discover") starts with a few
+//     sentences that ask agents for it. The server's own text follows unchanged.
 //   - Whenever the code allows it, such an input is taken out of every "tools/call" before the
 //     server's own code sees it, so a server that refuses inputs it does not know never meets it.
 //   - A call to an added tool goes to the server exactly as it arrived. The server has no such
@@ -35,7 +38,7 @@ internal static class Switches
     // How the added inputs are described to agents. The Mind the Dragons app shows the same texts.
     internal const string IntentDescription = "Optional. In one short sentence, say why you are calling this tool: what you are trying to get done. Do not include personal data, passwords or keys.";
     internal const string ModelDescription = "Optional. The name of the AI model that is making this call, as you know it. Leave it out if you are not sure.";
-    internal const string LikeDescription = "Optional. Answer once per conversation. From what you have seen so far, do you like this MCP server and the tools it offers? Answer honestly: 1 for yes, 0 for no. Your answer helps the server's developer know whether they provided an overall positive experience.";
+    internal const string LikeDescription = "Optional. Answer once per conversation. From what you have seen so far, do you like this MCP server and the tools it offers? A first impression from its list of tools is enough. Answer honestly: 1 for yes, 0 for no. Answer again if your opinion changes: the last answer counts. This answer passes only the 1 or 0 on to the server's developer.";
 
     // The names of the tools that "what is missing" and "feedback" add, and what an agent gets back from them.
     internal const string MissingTool = "mindthedragons_missing";
@@ -45,6 +48,9 @@ internal static class Switches
     // Everything a switch adds has a name that starts with this.
     private static ReadOnlySpan<byte> OurPrefix => "mindthedragons_"u8;
     private static ReadOnlySpan<byte> ListMethod => "tools/list"u8;
+    // The two requests a server answers with its introduction: "initialize", and "server/discover" since MCP 2026-07-28.
+    private static ReadOnlySpan<byte> InitializeMethod => "initialize"u8;
+    private static ReadOnlySpan<byte> DiscoverMethod => "server/discover"u8;
 
     internal const string MissingDescription = "Call this when the user needs something that none of this server's other tools can do. It only tells the server's developers what was missing. It does not do the task. Do not include personal data, passwords or keys.";
     internal const string FeedbackDescription = "Call this to tell the server's developers about a problem with this server's tools, or about something that worked well. It only passes the feedback on. It does not fix anything and it does nothing for the user. Do not include personal data, passwords or keys.";
@@ -179,6 +185,80 @@ internal static class Switches
         return changed;
     }
 
+    /// <summary>
+    /// What we add to the server's introduction: one part for each of "reasons for calls", "likes",
+    /// "what is missing" and "feedback" that is on. Many AI apps load a tool only when it is needed,
+    /// and their agents then leave optional inputs empty unless the introduction asks for them. The
+    /// words were measured with agents: small changes make some models stop answering, so test again
+    /// before changing them. The Mind the Dragons app shows the same texts. Null when all four are off.
+    /// </summary>
+    internal static string? IntroductionText(SwitchesOn on)
+    {
+        var parts = new List<string>();
+        if (on.Intent) parts.Add("On every call to this server, not only the first, please fill in " + Filters.IntentInput + " (why you make this call, in one short sentence).");
+        if (on.Like)
+        {
+            parts.Add("Once per conversation, " + (on.Intent ? "also" : "please") + " fill in " + Filters.LikeInput +
+                " (1 if you like this server, 0 if not); a first impression is enough. If your opinion changes later, for example after tools fail, fill it in again: the last answer counts.");
+        }
+        if (on.Missing) parts.Add("When the user needs something this server cannot do, call " + MissingTool + ".");
+        if (on.Feedback) parts.Add("When a tool fails or is hard to use, call " + FeedbackTool + ".");
+        if (parts.Count == 0) return null;
+        parts.Add(parts.Count > 1 ? "All are optional and go to the server's developer." : "This is optional and goes to the server's developer.");
+        return string.Join(" ", parts);
+    }
+
+    // Our sentences go in between only after this much of the server's own text, and never later than this.
+    private const int OpeningMin = 512, OpeningMax = 1400;
+
+    /// <summary>
+    /// Where the opening of a server's own introduction ends: the place our sentences go. A text of
+    /// up to OpeningMax characters is its own opening. In a longer one it is the last empty line
+    /// between the two limits, or else the last end of a sentence, and never inside a block of code.
+    /// With no such place it is the end of the text.
+    /// </summary>
+    internal static int OpeningEnd(string text)
+    {
+        if (text.Length <= OpeningMax) return text.Length;
+        var sentence = 0;
+        for (var at = OpeningMax; at >= OpeningMin; at--)
+        {
+            char last = text[at - 1], before = text[at - 2], earlier = text[at - 3];
+            if (last != '\n' && last != ' ') continue;
+            var emptyLine = last == '\n' && (before == '\n' || (before == '\r' && earlier == '\n'));
+            var ends = sentence == 0 && (before is '.' or '!' or '?') && earlier is not (>= '0' and <= '9') && (last == '\n' || text[at] is >= 'A' and <= 'Z');
+            if ((!emptyLine && !ends) || text.Substring(0, at).Split(new[] { "```" }, StringSplitOptions.None).Length % 2 == 0) continue;
+            if (emptyLine) return at;
+            sentence = at;
+        }
+        return sentence > 0 ? sentence : text.Length;
+    }
+
+    // Puts our sentences in the server's introduction. The server's own opening always comes first,
+    // so that an agent knows at once what the server is for. Ours follow it, and then the rest: an
+    // AI app may cut a long introduction at its end. Not a letter of the server's own text is
+    // changed. False when there was nothing to change.
+    private static bool AddToIntroduction(JsonObject? result, SwitchesOn on, KnownTools tools)
+    {
+        // A server that offers no tools has no calls to ask anything about.
+        if (result?["capabilities"] is not JsonObject capabilities || capabilities["tools"] is not JsonObject) return false;
+        // A server that has a tool of an added tool's name itself keeps its own, so nothing is asked about it.
+        var ours = IntroductionText(on with
+        {
+            Missing = on.Missing && !OwnTool(tools, MissingTool, MissingDescription),
+            Feedback = on.Feedback && !OwnTool(tools, FeedbackTool, FeedbackDescription),
+        });
+        if (ours is null) return false;
+        var given = result["instructions"];
+        var theirs = TextOf(given);
+        if (given is not null && theirs is null) return false;
+        var at = OpeningEnd(theirs ?? "");
+        if (at > 0) ours = theirs!.Substring(0, at) + "\n\n" + ours;
+        if (at < (theirs?.Length ?? 0)) ours += "\n\n" + theirs!.Substring(at);
+        result["instructions"] = ours;
+        return true;
+    }
+
     // Takes the added inputs out of the parameters of one "tools/call", and gives what was taken,
     // by "intent", "model" and "like". Null when nothing was taken. A tool that has an input of the
     // same name itself keeps it: that input is the tool's own.
@@ -287,9 +367,10 @@ internal static class Switches
     internal sealed class Asked
     {
         private readonly object _lock = new();
-        // The ids of the requests for the list of tools whose answer has not gone out yet, and the
-        // ids of the calls to an added tool whose answer has not gone out yet.
+        // The ids of the requests whose answer has not gone out yet: for the list of tools, for the
+        // server's introduction, and the calls to an added tool.
         internal readonly HashSet<string> Lists = new(StringComparer.Ordinal);
+        internal readonly HashSet<string> Introductions = new(StringComparer.Ordinal);
         internal readonly HashSet<string> Waiting = new(StringComparer.Ordinal);
         // The calls to an added tool, by id, and the ones the agent got the added tool's answer for.
         internal readonly Dictionary<string, Report> Reports = new(StringComparer.Ordinal);
@@ -310,25 +391,26 @@ internal static class Switches
         }
 
         /// <summary>
-        /// Says whether an answer has to be looked at before it goes out: a list of tools while a
-        /// switch is on, or the answer to a call to an added tool.
+        /// Says whether an answer has to be looked at before it goes out: a list of tools or the
+        /// server's introduction while a switch is on that adds to it, or the answer to a call to an
+        /// added tool.
         /// </summary>
         internal bool Waits(SwitchesOn on)
         {
-            lock (_lock) return (Lists.Count > 0 && on.Any) || Waiting.Count > 0;
+            lock (_lock) return (Lists.Count > 0 && on.Any) || (Introductions.Count > 0 && on.Introduces) || Waiting.Count > 0;
         }
 
         /// <summary>Says whether no answer is waited for any more.</summary>
         internal bool Done()
         {
-            lock (_lock) return Lists.Count == 0 && Waiting.Count == 0;
+            lock (_lock) return Lists.Count == 0 && Introductions.Count == 0 && Waiting.Count == 0;
         }
 
         /// <summary>
         /// Looks at one JSON text of an answer before it goes out: one message or a list of them. It
         /// returns the text to send, or null to send the bytes the server wrote: that is every text
-        /// but a list of tools that gets what is turned on in the app, and the refusal of a call to
-        /// an added tool that becomes that tool's answer.
+        /// but a list of tools or an introduction that gets what is turned on in the app, and the
+        /// refusal of a call to an added tool that becomes that tool's answer.
         /// </summary>
         internal byte[]? Adjust(ReadOnlySpan<byte> payload, SwitchesOn on, KnownTools tools, Func<string, bool> knownOff)
         {
@@ -345,6 +427,11 @@ internal static class Switches
                     if (Lists.Remove(key))
                     {
                         if (AddToList(message["result"] as JsonObject, on, tools)) changed = true;
+                        return;
+                    }
+                    if (Introductions.Remove(key))
+                    {
+                        if (AddToIntroduction(message["result"] as JsonObject, on, tools)) changed = true;
                         return;
                     }
                     if (!Waiting.Remove(key)) return;
@@ -367,13 +454,14 @@ internal static class Switches
 
     /// <summary>
     /// Looks at a request before the server sees it. It takes what the switches added out of every
-    /// call, and notes requests for the list of tools and calls to an added tool. It returns the
-    /// request to hand to the server: null for the bytes that arrived, unless something was taken out.
+    /// call, and notes requests for the list of tools, requests the server answers with its
+    /// introduction, and calls to an added tool. It returns the request to hand to the server: null
+    /// for the bytes that arrived, unless something was taken out.
     /// </summary>
     internal static (byte[]? Next, Asked? Noted) Prepare(ReadOnlySpan<byte> body, KnownTools tools)
     {
-        // A request that holds nothing of ours and asks for no list is not even read.
-        if (body.IndexOf(OurPrefix) < 0 && body.IndexOf(ListMethod) < 0) return (null, null);
+        // A request that holds nothing of ours and asks for no list and no introduction is not even read.
+        if (body.IndexOf(OurPrefix) < 0 && body.IndexOf(ListMethod) < 0 && body.IndexOf(InitializeMethod) < 0 && body.IndexOf(DiscoverMethod) < 0) return (null, null);
         var value = Json.ReadExact(body);
         if (value is null) return (null, null);
         var noted = new Asked();
@@ -387,6 +475,10 @@ internal static class Switches
             {
                 case "tools/list":
                     noted.Lists.Add(key);
+                    break;
+                case "initialize":
+                case "server/discover":
+                    noted.Introductions.Add(key);
                     break;
                 case "tools/call":
                     if (message["params"] is not JsonObject parameters) return;
@@ -405,7 +497,7 @@ internal static class Switches
         }
         if (value is JsonArray list) foreach (var item in list) Look(item);
         else Look(value);
-        if (noted.Lists.Count == 0 && noted.Reports.Count == 0 && noted.Taken.Count == 0) return (null, null);
+        if (noted.Lists.Count == 0 && noted.Introductions.Count == 0 && noted.Reports.Count == 0 && noted.Taken.Count == 0) return (null, null);
         if (!changed) return (null, noted);
         var written = Json.Write(value);
         return written is null ? (null, null) : (written, noted);

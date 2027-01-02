@@ -28,7 +28,7 @@ public class HatchlingOptions
     /// <summary>The key for this server. With no key the Hatchling does nothing.</summary>
     public string? Key { get; set; }
 
-    /// <summary>The address records are sent to. With no address the Hatchling does nothing.</summary>
+    /// <summary>The address to send to. Leave it out: the usual address is then used.</summary>
     public string? Endpoint { get; set; }
 
     /// <summary>
@@ -60,7 +60,10 @@ public class HatchlingOptions
     /// <summary>
     /// Allows the switches in the Mind the Dragons app that add an input or a tool to this server:
     /// likes, reasons for calls, AI model name, what is missing and feedback. Each is turned on and
-    /// off in the app. Without it nothing ever touches a request or an answer.
+    /// off in the app. Without it nothing ever touches a request or an answer. While likes, reasons
+    /// for calls, what is missing or feedback is on, the introduction this server sends to an AI app
+    /// that connects ("instructions") also has a few sentences that ask agents for them. They come
+    /// after your own opening lines. Your own text is not changed.
     /// </summary>
     public bool AllowAppSwitches { get; set; }
 
@@ -87,19 +90,19 @@ public class HatchlingOptions
 public static class Hatchling
 {
     /// <summary>The version of this Hatchling.</summary>
-    public const string Version = "0.1.1";
+    public const string Version = "0.2.0";
 
     /// <summary>
     /// Wraps the stream a server gets its messages from and the stream it answers on, for a server
     /// that is not reached over the web, such as one over standard input and output. It hands back a
     /// pair that behaves exactly like them: give the pair to your MCP package in their place.
-    /// With no key or no endpoint it hands back what it was given.
+    /// With no key, or with an endpoint that is not a web address, it hands back what it was given.
     /// </summary>
     public static (Stream Input, Stream Output) TrackStdio(Stream input, Stream output, HatchlingOptions options)
     {
         try
         {
-            if (input is null || output is null || options is null || string.IsNullOrEmpty(options.Key) || string.IsNullOrEmpty(options.Endpoint)) return (input!, output!);
+            if (input is null || output is null || options is null || !Core.CanSend(options)) return (input!, output!);
             var session = new StdioSession(new Core(options));
             return (new StdioInput(session, input), new StdioOutput(session, output));
         }
@@ -282,17 +285,21 @@ internal sealed class Core
         }
         Tools = new KnownTools(Recorder, given);
         // What an earlier start of this server knew about the switches is read at once.
-        if (Switches) Recorder.UseMemory(MemoryFolderFor(), options.Endpoint ?? "");
+        if (Switches) Recorder.UseMemory(MemoryFolderFor());
         // A server that allows the switches asks at once what is turned on, in the background, so
         // that it knows before an AI app asks for the list of tools.
         Hear();
     }
 
+    /// <summary>Whether records can be sent with these settings: there is a key, and the address is not a wrong one.</summary>
+    internal static bool CanSend(HatchlingOptions options) => !string.IsNullOrEmpty(options.Key) && Recorder.CleanEndpoint(options.Endpoint) is not null;
+
     private static Recorder RecorderFor(HatchlingOptions options)
     {
+        var endpoint = Recorder.CleanEndpoint(options.Endpoint);
         lock (TrackedLock)
         {
-            var id = options.Endpoint + "\n" + options.Key;
+            var id = endpoint + "\n" + options.Key;
             if (Tracked.TryGetValue(id, out var known))
             {
                 known.Restrict(options.NeverSendValues, options.NeverSendRealIds, options.NeverSendAddress);
